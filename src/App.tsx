@@ -1,0 +1,1880 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
+import {
+  Backpack,
+  ChevronDown,
+  ChevronUp,
+  Compass,
+  Crosshair,
+  DoorOpen,
+  Droplets,
+  Music,
+  Navigation,
+  Pause,
+  Play,
+  RotateCcw,
+  Settings,
+  ShieldCheck,
+  Skull,
+  Sparkles,
+  Swords,
+  Users,
+  Volume2,
+  VolumeX,
+  ZoomIn,
+} from 'lucide-react';
+import { BountyBoardModal } from './components/BountyBoardModal';
+import { CharacterMenu, MenuTab } from './components/CharacterMenu';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { FountainModal } from './components/FountainModal';
+import { ClassEmblem } from './components/GameEmblems';
+import { ItemArtwork } from './components/ItemArtwork';
+import { TitleSelectionStage } from './components/TitleSelectionStage';
+import { TouchControls } from './components/TouchControls';
+import {
+  loadCloudUserProfile,
+  saveCloudBuildPreset,
+  saveCloudUserProfile,
+  signInWithGoogle,
+  signOutAccount,
+  subscribeAuth,
+} from './firebase';
+import {
+  AccessibilitySettings,
+  DEFAULT_GAMEPLAY_ZOOM,
+  FloatTextItem,
+  GamePhase,
+  HudSnapshot,
+  MAX_ZOOM,
+  MIN_ZOOM,
+  OVERDRIVE_DURATION_SEC,
+  PLAYER_MAX_HP,
+  SIGIL_MAX_COUNT,
+  STAMINA_BASE_MAX,
+} from './game/constants';
+import { FOUNTAIN_TIER_LABELS } from './game/fountain';
+import {
+  CLASSES,
+  ELEMENTS,
+  ElementType,
+  Loadout,
+  ServantClass,
+} from './game/loadout';
+import {
+  BuildPreset,
+  LootToastItem,
+  RpgState,
+  addMasteryXp,
+  computeStats,
+  getActiveMilestoneTrackViews,
+  getMasteryBonuses,
+  isDailyChestClaimed,
+  loadSavedProfile,
+  recordQuestProgress,
+  resetSavedProfile,
+  rollKillLoot,
+  rollMysteryCache,
+  saveProfile,
+  updateAchievementProgress,
+} from './game/rpg';
+import {
+  ActiveBountyState,
+  ActiveWorldEventState,
+  DistrictBountyDef,
+  WORLD_EVENTS,
+  WaveRewardGrant,
+  generateWaveCommissions,
+  getWaveDifficultyProfile,
+} from './game/waves';
+import { KidapawanGameEngine } from './game/GameEngine';
+
+const INITIAL_HUD: HudSnapshot = {
+  hp: PLAYER_MAX_HP,
+  maxHp: PLAYER_MAX_HP,
+  stamina: STAMINA_BASE_MAX,
+  maxStamina: STAMINA_BASE_MAX,
+  isExhausted: false,
+  counterReadySec: 0,
+  finisherReady: false,
+  classGauge: 0,
+  classGaugeMax: SIGIL_MAX_COUNT,
+  classGaugeLabel: 'Sigils',
+  overdriveActiveSec: 0,
+
+  kills: 0,
+  score: 0,
+  combo: 0,
+  comboRank: 'C',
+  comboMult: 1.0,
+  comboTimerRatio: 0,
+  wave: 1,
+  totalWaves: 99,
+  waveName: 'First Dusk Patrol',
+  waveRemaining: 0,
+  waveTotal: 0,
+  waveBreatherSec: 0,
+  waveCleared: false,
+  streetZombies: 0,
+
+  activeZone: 'park_lobby',
+  inPlaza: true,
+  zoneLabel: 'SAFE LOBBY · KIDAPAWAN PARK',
+  nearFountain: false,
+  nearExitPortal: false,
+  nearReturnPortal: false,
+  returnPortalActive: false,
+  zoneTransitionAlpha: 0,
+
+  bankedExp: 0,
+  apoShards: 0,
+  radiantShards: 0,
+  fountainVisualTier: 0,
+
+  dashCooldownRatio: 0,
+  dashCooldownSec: 0,
+  attackCooldownRatio: 0,
+  attackChainStep: 0,
+  attackChainTotal: 4,
+  attackStepName: '',
+  activePerks: [],
+  fps: 60,
+  zoom: DEFAULT_GAMEPLAY_ZOOM,
+  isMuted: false,
+  isMusicMuted: false,
+  sfxVolume: 1,
+  musicVolume: 1,
+  skillCooldownRatio: 0,
+  skillCooldownSec: 0,
+  skillName: 'Skill',
+  energy: 0,
+  burstName: 'Burst',
+
+  lockedTargetId: null,
+  isHardLocked: false,
+  lockedTargetName: '',
+  activeBoss: null,
+  activeBounty: null,
+  activeWorldEvent: null,
+};
+
+function GameViewport() {
+  const mountRef = useRef<HTMLDivElement | null>(null);
+  const engineRef = useRef<KidapawanGameEngine | null>(null);
+
+  const initialSave = useMemo(() => loadSavedProfile(), []);
+
+  const [phase, setPhase] = useState<GamePhase>('title');
+  const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
+  const [floats, setFloats] = useState<FloatTextItem[]>([]);
+  const [lootToasts, setLootToasts] = useState<LootToastItem[]>([]);
+  const [waveClearNotice, setWaveClearNotice] = useState<WaveRewardGrant | null>(null);
+  const [servantClass, setServantClass] = useState<ServantClass>('saber');
+  const [element, setElement] = useState<ElementType>('pyro');
+  const [titleViewMode, setTitleViewMode] = useState<'hero' | 'map'>('hero');
+  const [waveBanner, setWaveBanner] = useState<{ wave: number; subtitle: string } | null>(null);
+  const [streakCallout, setStreakCallout] = useState<{ id: number; title: string; color: string } | null>(null);
+  const [damageFlashKey, setDamageFlashKey] = useState(0);
+  const prevZoneRef = useRef(hud.activeZone);
+  const prevWaveRef = useRef<number>(1);
+  const prevHpRef = useRef<number>(PLAYER_MAX_HP);
+  const prevComboRef = useRef<number>(0);
+  const prevOverdriveRef = useRef<number>(0);
+  const waveBannerTimerRef = useRef<number | null>(null);
+  const streakTimerRef = useRef<number | null>(null);
+
+  const [rpg, setRpg] = useState<RpgState>(() => initialSave.rpg);
+  const rpgRef = useRef(rpg);
+  rpgRef.current = rpg;
+
+  const [bestScore, setBestScore] = useState<number>(() => initialSave.bestScore);
+  const [bestWave, setBestWave] = useState<number>(() => initialSave.bestWave);
+  const [accessibility, setAccessibility] = useState<AccessibilitySettings>(() => ({
+    shakeStrength: initialSave.shakeStrength,
+    reducedMotion: initialSave.reducedMotion,
+  }));
+
+  const [menu, setMenu] = useState<MenuTab | null>(null);
+  const [fountainOpen, setFountainOpen] = useState(false);
+  const [bountyOpen, setBountyOpen] = useState(false);
+  const [hudDetailsOpen, setHudDetailsOpen] = useState(false);
+
+  const [waveCommissions, setWaveCommissions] = useState<DistrictBountyDef[]>(() =>
+    generateWaveCommissions(1, 0)
+  );
+  const [commissionRerollsUsed, setCommissionRerollsUsed] = useState(0);
+  const [commissionStreak, setCommissionStreak] = useState(0);
+  const commissionStreakRef = useRef(0);
+  commissionStreakRef.current = commissionStreak;
+
+  const [activeBounty, setActiveBounty] = useState<ActiveBountyState | null>(() => {
+    const initialOffers = generateWaveCommissions(1, 0);
+    return {
+      def: initialOffers[0],
+      progress: initialOffers[0].endowedStart,
+      completed: false,
+      claimed: false,
+    };
+  });
+  const [activeWorldEvent, setActiveWorldEvent] = useState<ActiveWorldEventState | null>(null);
+  const activeBountyRef = useRef(activeBounty);
+  activeBountyRef.current = activeBounty;
+  const activeEventRef = useRef(activeWorldEvent);
+  activeEventRef.current = activeWorldEvent;
+  const grantCommissionRef = useRef<(bounty: ActiveBountyState) => void>(() => {});
+
+  const pausedByMenu = useRef(false);
+  const [fatalError, setFatalError] = useState<string | null>(null);
+  const [engineConfig, setEngineConfig] = useState<{ attempt: number; safeMode: boolean }>({
+    attempt: 0,
+    safeMode: false,
+  });
+
+  // Firebase Auth & Cloud Save state
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [cloudSyncStatus, setCloudSyncStatus] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
+  const cloudDocExistsRef = useRef(false);
+  const lastCloudFingerprintRef = useRef('');
+
+  useEffect(() => {
+    const unsub = subscribeAuth(async (user) => {
+      setAuthUser(user);
+      if (!user) {
+        cloudDocExistsRef.current = false;
+        setCloudSyncStatus('idle');
+        return;
+      }
+      setCloudSyncStatus('syncing');
+      try {
+        const loaded = await loadCloudUserProfile(user);
+        if (loaded) {
+          cloudDocExistsRef.current = true;
+          const localTs = rpgRef.current.updatedAtMs ?? 0;
+          if (loaded.updatedAtMs > localTs || (bestWave <= 1 && loaded.bestWave > 1)) {
+            setRpg(loaded.rpg);
+            setBestScore((cur) => Math.max(cur, loaded.bestScore));
+            setBestWave((cur) => Math.max(cur, loaded.bestWave));
+            setAccessibility(loaded.accessibility);
+          }
+          setCloudSyncStatus('synced');
+        } else {
+          cloudDocExistsRef.current = false;
+          setCloudSyncStatus('idle');
+        }
+      } catch {
+        setCloudSyncStatus('error');
+      }
+    });
+    return unsub;
+  }, [bestWave]);
+
+  // Debounced Firestore sync when signed in (skipped on rapid frames / zero-change writes)
+  useEffect(() => {
+    if (!authUser) return;
+    const fingerprint = JSON.stringify({
+      rpg,
+      bestScore,
+      bestWave,
+      accessibility,
+    });
+    if (fingerprint === lastCloudFingerprintRef.current) return;
+
+    const timer = window.setTimeout(async () => {
+      setCloudSyncStatus('syncing');
+      try {
+        await saveCloudUserProfile(
+          authUser,
+          rpg,
+          bestScore,
+          bestWave,
+          accessibility,
+          cloudDocExistsRef.current
+        );
+        cloudDocExistsRef.current = true;
+        lastCloudFingerprintRef.current = fingerprint;
+        setCloudSyncStatus('synced');
+      } catch {
+        setCloudSyncStatus('error');
+      }
+    }, 1800);
+
+    return () => clearTimeout(timer);
+  }, [authUser, rpg, bestScore, bestWave, accessibility]);
+
+  const handleSignInGoogle = useCallback(async () => {
+    try {
+      await signInWithGoogle();
+    } catch {
+      setCloudSyncStatus('error');
+    }
+  }, []);
+
+  const handleSignOut = useCallback(async () => {
+    try {
+      await signOutAccount();
+    } catch {
+      // ignore sign-out error
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (waveBannerTimerRef.current !== null) {
+        clearTimeout(waveBannerTimerRef.current);
+      }
+      if (streakTimerRef.current !== null) {
+        clearTimeout(streakTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Dopamine damage flash, overdrive surge, and combo milestone callouts
+  useEffect(() => {
+    if (phase !== 'playing') {
+      prevHpRef.current = hud.hp;
+      prevComboRef.current = 0;
+      prevOverdriveRef.current = 0;
+      return;
+    }
+    if (hud.hp < prevHpRef.current - 1 && hud.activeZone === 'combat_zone') {
+      setDamageFlashKey((k) => k + 1);
+    }
+    prevHpRef.current = hud.hp;
+
+    const triggerCallout = (title: string, color: string) => {
+      setStreakCallout({ id: Date.now(), title, color });
+      if (streakTimerRef.current !== null) clearTimeout(streakTimerRef.current);
+      streakTimerRef.current = window.setTimeout(() => {
+        streakTimerRef.current = null;
+        setStreakCallout(null);
+      }, 1700);
+    };
+
+    if (hud.overdriveActiveSec > 0 && prevOverdriveRef.current <= 0) {
+      triggerCallout('OVERDRIVE · BURST FULL', '#fbbf24');
+    } else if (hud.combo > prevComboRef.current) {
+      if (hud.combo === 6) triggerCallout('BRUTAL · A RANK', '#38bdf8');
+      else if (hud.combo === 10) triggerCallout('SAVAGE · S RANK', '#f97316');
+      else if (hud.combo === 16) triggerCallout('SHOWSTOPPER · SS RANK', '#ec4899');
+      else if (hud.combo === 25) triggerCallout('APO-KALYPSE · SSS!', '#fbbf24');
+    }
+    prevComboRef.current = hud.combo;
+    prevOverdriveRef.current = hud.overdriveActiveSec;
+
+    // Progress combo-based Per-Wave Commission
+    const curComm = activeBountyRef.current;
+    if (
+      hud.activeZone === 'combat_zone' &&
+      curComm &&
+      !curComm.completed &&
+      curComm.def.objective === 'combo_mastery' &&
+      hud.combo > curComm.progress
+    ) {
+      const nextProg = Math.min(curComm.def.targetCount, hud.combo);
+      if (nextProg >= curComm.def.targetCount) {
+        grantCommissionRef.current({ ...curComm, progress: nextProg, completed: true, claimed: false });
+      } else {
+        setActiveBounty({ ...curComm, progress: nextProg });
+      }
+    }
+  }, [phase, hud.hp, hud.combo, hud.overdriveActiveSec, hud.activeZone]);
+
+  // Wave announcement banner + Per-Wave Commission refresh
+  useEffect(() => {
+    const showBanner = (wave: number, subtitle: string) => {
+      setWaveBanner({ wave, subtitle });
+      if (waveBannerTimerRef.current !== null) {
+        clearTimeout(waveBannerTimerRef.current);
+      }
+      waveBannerTimerRef.current = window.setTimeout(() => {
+        waveBannerTimerRef.current = null;
+        setWaveBanner(null);
+      }, 2600);
+    };
+
+    const enteredCombat = prevZoneRef.current !== 'combat_zone' && hud.activeZone === 'combat_zone';
+    const nextWaveStarted = hud.activeZone === 'combat_zone' && hud.wave > prevWaveRef.current && !hud.waveCleared;
+
+    if (enteredCombat || nextWaveStarted) {
+      prevWaveRef.current = hud.wave;
+      const profile = getWaveDifficultyProfile(hud.wave);
+      showBanner(hud.wave, `${hud.waveName} · ${profile.tierLabel}`);
+
+      // Generate fresh 3 Per-Wave Commissions whenever entering a new wave
+      if (activeBountyRef.current?.def.waveNumber !== hud.wave) {
+        const offers = generateWaveCommissions(hud.wave, 0);
+        setWaveCommissions(offers);
+        setCommissionRerollsUsed(0);
+        setActiveBounty({
+          def: offers[0],
+          progress: offers[0].endowedStart,
+          completed: false,
+          claimed: false,
+        });
+      }
+    } else if (phase === 'title' || phase === 'gameover') {
+      prevWaveRef.current = 1;
+      setWaveBanner(null);
+      const resetOffers = generateWaveCommissions(1, 0);
+      setWaveCommissions(resetOffers);
+      setCommissionRerollsUsed(0);
+      setCommissionStreak(0);
+      setActiveBounty({
+        def: resetOffers[0],
+        progress: resetOffers[0].endowedStart,
+        completed: false,
+        claimed: false,
+      });
+    }
+    prevZoneRef.current = hud.activeZone;
+  }, [phase, hud.activeZone, hud.wave, hud.waveName, hud.waveCleared]);
+
+  // World event countdown ticker while in Combat Zone
+  useEffect(() => {
+    if (phase !== 'playing' || hud.activeZone !== 'combat_zone' || !activeWorldEvent || activeWorldEvent.completed) {
+      return;
+    }
+    const id = window.setInterval(() => {
+      setActiveWorldEvent((cur) => {
+        if (!cur || cur.completed) return cur;
+        const nextSec = cur.remainingSec - 1;
+        if (nextSec <= 0) return null;
+        return { ...cur, remainingSec: nextSec };
+      });
+    }, 1000);
+    return () => clearInterval(id);
+  }, [phase, hud.activeZone, activeWorldEvent]);
+
+  // Auto-save locally on RPG/score/accessibility updates
+  useEffect(() => {
+    saveProfile({
+      version: 1,
+      rpg,
+      bestScore,
+      bestWave,
+      shakeStrength: accessibility.shakeStrength,
+      reducedMotion: accessibility.reducedMotion,
+    });
+  }, [rpg, bestScore, bestWave, accessibility]);
+
+  useEffect(() => {
+    if (hud.score > bestScore) setBestScore(hud.score);
+  }, [hud.score, bestScore]);
+
+  useEffect(() => {
+    const container = mountRef.current;
+    if (!container) return;
+
+    const floatTimers = new Set<number>();
+    const toastTimers = new Set<number>();
+    let engine: KidapawanGameEngine | null = null;
+    try {
+      engine = new KidapawanGameEngine(
+        container,
+        {
+          onPhaseChange: (nextPhase) => setPhase(nextPhase),
+          onHudUpdate: (nextHud) => setHud(nextHud),
+          onFloatText: (item) => {
+            setFloats((prev) => [...prev.slice(-14), item]);
+            const tid = window.setTimeout(() => {
+              floatTimers.delete(tid);
+              setFloats((prev) => prev.filter((f) => f.id !== item.id));
+            }, 720);
+            floatTimers.add(tid);
+          },
+          onFatalError: (msg) => setFatalError(msg),
+          onContextRestored: () => setFatalError(null),
+          onGainExp: (rawAmount) => {
+            setRpg((prev) => {
+              const masteryExpMult = 1 + getMasteryBonuses(prev.masteryRank).expPct;
+              const gained = Math.max(1, Math.round(rawAmount * masteryExpMult));
+              return {
+                ...prev,
+                bankedExp: prev.bankedExp + gained,
+                updatedAtMs: Date.now(),
+              };
+            });
+          },
+          onWaveClear: (reward) => {
+            if (!reward.granted) return;
+            setWaveClearNotice(reward);
+            setBestWave((cur) => Math.max(cur, reward.wave));
+            if (!activeBountyRef.current?.completed) {
+              setCommissionStreak(0);
+            }
+            setRpg((prev) => {
+              let next: RpgState = {
+                ...prev,
+                bankedExp: prev.bankedExp + reward.bonusExp,
+                apoShards: prev.apoShards + reward.apoShards,
+                radiantShards: prev.radiantShards + reward.radiantShards,
+                highestWave: Math.max(prev.highestWave, reward.wave),
+                materials: {
+                  ...prev.materials,
+                  reforgeCore: prev.materials.reforgeCore + reward.reforgeCores,
+                  awakeningShard: prev.materials.awakeningShard + reward.awakeningShards,
+                },
+                updatedAtMs: Date.now(),
+              };
+              next = addMasteryXp(next, 25 + reward.wave * 8);
+              next = recordQuestProgress(next, 'waves', 1);
+              next = updateAchievementProgress(next, 'highestWave', reward.wave, true);
+              return next;
+            });
+          },
+          onPerfectDodge: () => {
+            setRpg((prev) => {
+              let next = recordQuestProgress(prev, 'dodges', 1);
+              next = updateAchievementProgress(next, 'dodges', 1, false);
+              return next;
+            });
+            const curBounty = activeBountyRef.current;
+            if (curBounty && !curBounty.completed && curBounty.def.objective === 'perfect_dashes') {
+              const nextProg = Math.min(curBounty.def.targetCount, curBounty.progress + 1);
+              if (nextProg >= curBounty.def.targetCount) {
+                grantCommissionRef.current({ ...curBounty, progress: nextProg, completed: true, claimed: false });
+              } else {
+                setActiveBounty({ ...curBounty, progress: nextProg });
+              }
+            }
+          },
+          onOpenFountain: () => {
+            setMenu(null);
+            setBountyOpen(false);
+            setFountainOpen(true);
+          },
+          onZoneChange: (zone) => {
+            if (zone !== 'park_lobby') {
+              setFountainOpen(false);
+              setWaveClearNotice(null);
+              if (!activeEventRef.current) {
+                const tpl = WORLD_EVENTS[Math.floor(Math.random() * WORLD_EVENTS.length)];
+                setActiveWorldEvent({
+                  def: tpl,
+                  remainingSec: tpl.durationSec,
+                  progress: 0,
+                  completed: false,
+                });
+              }
+            } else {
+              setWaveClearNotice(null);
+            }
+          },
+          onKill: (info) => {
+            setRpg((prev) => {
+              const { next: afterLoot, toast } = rollKillLoot(prev, Boolean(info?.isBoss), Boolean(info?.isElite));
+              if (toast) {
+                setLootToasts((cur) => [...cur.slice(-3), toast]);
+                const tId = window.setTimeout(() => {
+                  toastTimers.delete(tId);
+                  setLootToasts((cur) => cur.filter((x) => x.id !== toast.id));
+                }, 3600);
+                toastTimers.add(tId);
+              }
+              let updated = {
+                ...afterLoot,
+                totalKills: afterLoot.totalKills + 1,
+              };
+              updated = recordQuestProgress(updated, 'kills', 1);
+              updated = updateAchievementProgress(updated, 'kills', updated.totalKills, true);
+              return updated;
+            });
+
+            // Progress kill-based Per-Wave Commission (sector_kills or elite_execution)
+            const curBounty = activeBountyRef.current;
+            if (
+              curBounty &&
+              !curBounty.completed &&
+              (curBounty.def.objective === 'sector_kills' || curBounty.def.objective === 'elite_execution')
+            ) {
+              const dist = Math.hypot(info.x - curBounty.def.targetX, info.z - curBounty.def.targetZ);
+              const gain =
+                curBounty.def.objective === 'elite_execution' && (info.isBoss || info.isElite)
+                  ? 3
+                  : dist <= 48
+                  ? 2
+                  : 1;
+              const nextProg = Math.min(curBounty.def.targetCount, curBounty.progress + gain);
+              if (nextProg >= curBounty.def.targetCount) {
+                grantCommissionRef.current({ ...curBounty, progress: nextProg, completed: true, claimed: false });
+              } else {
+                setActiveBounty({
+                  ...curBounty,
+                  progress: nextProg,
+                });
+              }
+            }
+
+            // Progress active World Event if near beacon
+            const curEvt = activeEventRef.current;
+            if (curEvt && !curEvt.completed) {
+              const dist = Math.hypot(info.x - curEvt.def.x, info.z - curEvt.def.z);
+              if (dist <= 52) {
+                const nextProg = curEvt.progress + 1;
+                const done = nextProg >= curEvt.def.targetKills;
+                if (done) {
+                  setRpg((prev) => {
+                    let next: RpgState = {
+                      ...prev,
+                      bankedExp: prev.bankedExp + curEvt.def.rewardExp,
+                      apoShards: prev.apoShards + curEvt.def.rewardApoShards,
+                      materials: {
+                        ...prev.materials,
+                        awakeningShard: prev.materials.awakeningShard + curEvt.def.rewardAwakeningShards,
+                      },
+                    };
+                    next = addMasteryXp(next, 55);
+                    return next;
+                  });
+                  setLootToasts((cur) => [
+                    ...cur.slice(-2),
+                    {
+                      id: Date.now(),
+                      name: `${curEvt.def.title} Cleared`,
+                      rarity: 5,
+                      subtitle: `+${curEvt.def.rewardApoShards} Apo Shards · +${curEvt.def.rewardExp} EXP`,
+                    },
+                  ]);
+                }
+                setActiveWorldEvent({
+                  ...curEvt,
+                  progress: nextProg,
+                  completed: done,
+                });
+              }
+            }
+          },
+        },
+        { safeMode: engineConfig.safeMode }
+      );
+      engineRef.current = engine;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!engineConfig.safeMode && !/blocked/i.test(msg)) {
+        setEngineConfig((prev) => ({ attempt: prev.attempt + 1, safeMode: true }));
+      } else {
+        setFatalError(msg);
+      }
+    }
+
+    return () => {
+      floatTimers.forEach((tid) => clearTimeout(tid));
+      floatTimers.clear();
+      toastTimers.forEach((tid) => clearTimeout(tid));
+      toastTimers.clear();
+      engine?.dispose();
+      engineRef.current = null;
+    };
+  }, [engineConfig.attempt, engineConfig.safeMode]);
+
+  const activeLoadout = useMemo<Loadout>(() => ({ servantClass, element }), [servantClass, element]);
+  const stats = useMemo(() => computeStats(rpg, activeLoadout), [rpg, activeLoadout]);
+
+  // Keep engine synced with loadout, stats, Fountain bonuses, Runes, saved EXP/Shards, and Bounties
+  useEffect(() => {
+    engineRef.current?.setLoadout(activeLoadout);
+    engineRef.current?.setStats(stats);
+  }, [activeLoadout, stats]);
+
+  useEffect(() => {
+    engineRef.current?.setFountainRanks(rpg.fountainRanks, false);
+    engineRef.current?.setEquippedRunes(rpg.equippedRunes);
+    engineRef.current?.setSavedResources(rpg.bankedExp, rpg.apoShards, rpg.radiantShards);
+  }, [rpg.fountainRanks, rpg.equippedRunes, rpg.bankedExp, rpg.apoShards, rpg.radiantShards]);
+
+  useEffect(() => {
+    engineRef.current?.setBountyAndEvent(activeBounty, activeWorldEvent);
+  }, [activeBounty, activeWorldEvent]);
+
+  useEffect(() => {
+    engineRef.current?.setAccessibility(accessibility);
+  }, [accessibility]);
+
+  useEffect(() => {
+    engineRef.current?.setTitleViewMode(titleViewMode);
+  }, [titleViewMode]);
+
+  useEffect(() => {
+    engineRef.current?.setCharacterFocus(Boolean(menu));
+  }, [menu]);
+
+  const handleSelectClass = (id: ServantClass) => {
+    setServantClass(id);
+    if (titleViewMode !== 'hero') {
+      setTitleViewMode('hero');
+      engineRef.current?.setTitleViewMode('hero');
+    }
+    engineRef.current?.previewLoadout({ servantClass: id, element }, true);
+  };
+
+  const handleSelectElement = (id: ElementType) => {
+    setElement(id);
+    engineRef.current?.previewLoadout({ servantClass, element: id }, true);
+  };
+
+  const startWithLoadout = () => {
+    engineRef.current?.setStats(stats);
+    engineRef.current?.setFountainRanks(rpg.fountainRanks, false);
+    engineRef.current?.setEquippedRunes(rpg.equippedRunes);
+    engineRef.current?.setSavedResources(rpg.bankedExp, rpg.apoShards, rpg.radiantShards);
+    engineRef.current?.setAccessibility(accessibility);
+    engineRef.current?.startGame({ servantClass, element });
+  };
+
+  const openMenu = (tab: MenuTab) => {
+    if (phase === 'title' || phase === 'gameover' || phase === 'victory') return;
+    setFountainOpen(false);
+    setBountyOpen(false);
+    if (phase === 'playing') {
+      engineRef.current?.pauseGame();
+      pausedByMenu.current = true;
+    }
+    setMenu(tab);
+  };
+
+  const closeMenu = () => {
+    setMenu(null);
+    if (pausedByMenu.current) {
+      pausedByMenu.current = false;
+      engineRef.current?.resumeGame();
+    }
+  };
+
+  const openFountain = () => {
+    if (hud.activeZone !== 'park_lobby' || phase !== 'playing') return;
+    setMenu(null);
+    setBountyOpen(false);
+    setFountainOpen(true);
+  };
+
+  const pushLootToast = useCallback((toast: LootToastItem) => {
+    setLootToasts((cur) => [...cur.slice(-3), toast]);
+    window.setTimeout(() => {
+      setLootToasts((cur) => cur.filter((x) => x.id !== toast.id));
+    }, 3800);
+  }, []);
+
+  const completeAndClaimCommission = useCallback(
+    (targetBounty: ActiveBountyState) => {
+      if (targetBounty.claimed) return;
+      const def = targetBounty.def;
+      const nextStreak = commissionStreakRef.current + 1;
+      const streakBonusApo = nextStreak >= 2 ? Math.min(3, nextStreak - 1) : 0;
+      const streakMxpMult = nextStreak >= 2 ? 1 + Math.min(0.75, (nextStreak - 1) * 0.25) : 1;
+      setCommissionStreak(nextStreak);
+
+      let cacheToast: LootToastItem | null = null;
+      setRpg((prev) => {
+        let next: RpgState = {
+          ...prev,
+          apoShards: prev.apoShards + def.rewardApoShards + streakBonusApo,
+          radiantShards: prev.radiantShards + def.rewardRadiantShards,
+          bountiesCompleted: prev.bountiesCompleted + 1,
+          materials: {
+            ...prev.materials,
+            reforgeCore: prev.materials.reforgeCore + def.rewardReforgeCores,
+            awakeningShard: prev.materials.awakeningShard + def.rewardAwakeningShards,
+          },
+          updatedAtMs: Date.now(),
+        };
+        next = addMasteryXp(next, Math.round(def.rewardMasteryXp * streakMxpMult));
+        next = recordQuestProgress(next, 'bounties', 1);
+        next = updateAchievementProgress(next, 'bounties', next.bountiesCompleted, true);
+        if (def.hasMysteryCache) {
+          const rolled = rollMysteryCache(next, 'Apex Wave Cache');
+          next = rolled.next;
+          cacheToast = rolled.toast;
+        }
+        return next;
+      });
+
+      pushLootToast({
+        id: Date.now() + Math.floor(Math.random() * 1000),
+        name: `${def.title} Cleared!`,
+        rarity: def.tier === 'apex' ? 5 : 4,
+        subtitle: `+${def.rewardApoShards + streakBonusApo} Apo Shards · +${def.rewardReforgeCores} Cores${
+          nextStreak >= 2 ? ` · ${nextStreak}x Streak` : ''
+        }`,
+      });
+      if (cacheToast) pushLootToast(cacheToast);
+
+      setActiveBounty({
+        ...targetBounty,
+        progress: def.targetCount,
+        completed: true,
+        claimed: true,
+      });
+    },
+    [pushLootToast]
+  );
+
+  grantCommissionRef.current = completeAndClaimCommission;
+
+  const handleClaimBounty = () => {
+    if (!activeBounty || !activeBounty.completed || activeBounty.claimed) return;
+    completeAndClaimCommission(activeBounty);
+  };
+
+  const handleSelectBounty = (def: DistrictBountyDef) => {
+    if (activeBounty?.completed && activeBounty.def.waveNumber === def.waveNumber) return;
+    setActiveBounty({
+      def,
+      progress: def.endowedStart,
+      completed: false,
+      claimed: false,
+    });
+  };
+
+  const handleRerollCommissions = () => {
+    if (commissionRerollsUsed >= 1 || activeBounty?.completed) return;
+    const nextReroll = commissionRerollsUsed + 1;
+    const offers = generateWaveCommissions(hud.wave, nextReroll);
+    setCommissionRerollsUsed(nextReroll);
+    setWaveCommissions(offers);
+    setActiveBounty({
+      def: offers[0],
+      progress: offers[0].endowedStart,
+      completed: false,
+      claimed: false,
+    });
+  };
+
+  const handleResetSave = () => {
+    const fresh = resetSavedProfile();
+    setRpg(fresh.rpg);
+    setBestScore(fresh.bestScore);
+    setBestWave(fresh.bestWave);
+    setAccessibility({ shakeStrength: fresh.shakeStrength, reducedMotion: fresh.reducedMotion });
+  };
+
+  const handleJoystickMove = useCallback((nx: number, ny: number) => {
+    engineRef.current?.setJoystick(nx, ny);
+  }, []);
+  const handleAttackHeldChange = useCallback((held: boolean) => {
+    engineRef.current?.setAttackHeld(held);
+  }, []);
+  const handleDash = useCallback(() => {
+    engineRef.current?.triggerDash();
+  }, []);
+  const handleSkill = useCallback(() => {
+    engineRef.current?.triggerSkill();
+  }, []);
+  const handleBurst = useCallback(() => {
+    engineRef.current?.triggerBurst();
+  }, []);
+  const handleToggleLock = useCallback(() => {
+    engineRef.current?.toggleLockOn();
+  }, []);
+  const handleInteract = useCallback(() => {
+    engineRef.current?.triggerInteract();
+  }, []);
+
+  const openRef = useRef(openMenu);
+  openRef.current = openMenu;
+  const closeRef = useRef(closeMenu);
+  closeRef.current = closeMenu;
+  const menuRef = useRef(menu);
+  menuRef.current = menu;
+  const fountainOpenRef = useRef(fountainOpen);
+  fountainOpenRef.current = fountainOpen;
+  const bountyOpenRef = useRef(bountyOpen);
+  bountyOpenRef.current = bountyOpen;
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+      if (e.code === 'Escape') {
+        if (fountainOpenRef.current) {
+          e.preventDefault();
+          setFountainOpen(false);
+          return;
+        }
+        if (bountyOpenRef.current) {
+          e.preventDefault();
+          setBountyOpen(false);
+          return;
+        }
+        if (menuRef.current) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          closeRef.current();
+          return;
+        }
+      }
+      if (e.code === 'KeyC' || e.code === 'KeyB') {
+        const tab: MenuTab = e.code === 'KeyC' ? 'character' : 'bag';
+        if (menuRef.current === tab) closeRef.current();
+        else openRef.current(tab);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, []);
+
+  const cls = CLASSES[servantClass];
+  const el = ELEMENTS[element];
+  const accent = el.color;
+  const inLobby = hud.activeZone === 'park_lobby';
+
+  const hpPercent = Math.max(0, Math.min(100, (hud.hp / Math.max(1, hud.maxHp)) * 100));
+  const hpColor = hpPercent > 55 ? 'bg-emerald-500' : hpPercent > 28 ? 'bg-amber-400' : 'bg-red-500';
+  const anyModalOpen = Boolean(menu || fountainOpen || bountyOpen);
+
+  const interactLabel =
+    inLobby && hud.nearExitPortal
+      ? 'Enter Combat Zone'
+      : inLobby && hud.nearFountain
+      ? 'Sacred Fountain'
+      : !inLobby && hud.nearReturnPortal
+      ? 'Return to Park'
+      : null;
+
+  const userDisplayName = authUser
+    ? (authUser.displayName?.replace(/@.*/, '') || 'Kidapawan Vanguard')
+    : null;
+
+  const dailyDoneCount = rpg.dailyQuests.filter((q) => q.progress >= q.target).length;
+  const readyDailyChests =
+    (dailyDoneCount >= 2 && !isDailyChestClaimed(rpg, 2) ? 1 : 0) +
+    (dailyDoneCount >= 4 && !isDailyChestClaimed(rpg, 4) ? 1 : 0);
+  const readyMilestoneCount = getActiveMilestoneTrackViews(rpg).filter((m) => m.ready).length;
+  const claimableOpCount =
+    rpg.dailyQuests.filter((q) => !q.claimed && q.progress >= q.target).length +
+    readyDailyChests +
+    readyMilestoneCount +
+    (activeBounty?.completed && !activeBounty.claimed ? 1 : 0);
+
+  const sigilPips = SIGIL_MAX_COUNT;
+  const overdrivePct = Math.max(0, Math.min(100, (hud.overdriveActiveSec / OVERDRIVE_DURATION_SEC) * 100));
+
+  return (
+    <div className="relative h-[100dvh] w-[100vw] overflow-hidden bg-stone-950 touch-none select-none">
+      {/* Isolated WebGL Canvas Container */}
+      <div ref={mountRef} className="fixed inset-0 z-0 h-full w-full touch-none" />
+
+      {/* Adrenaline & Damage Edge Vignettes (Pure radial shadow, zero backdrop-filter) */}
+      {phase === 'playing' && !inLobby && (
+        <>
+          {(hud.overdriveActiveSec > 0 || hud.counterReadySec > 0 || hud.combo >= 10) && (
+            <div
+              className="pointer-events-none fixed inset-0 z-5 transition-opacity duration-200"
+              style={{
+                boxShadow:
+                  hud.counterReadySec > 0
+                    ? 'inset 0 0 95px rgba(56, 189, 248, 0.36)'
+                    : hud.overdriveActiveSec > 0
+                    ? 'inset 0 0 95px rgba(251, 191, 36, 0.32)'
+                    : 'inset 0 0 75px rgba(249, 115, 22, 0.22)',
+              }}
+            />
+          )}
+          {damageFlashKey > 0 && (
+            <div
+              key={damageFlashKey}
+              className="animate-damage-flash pointer-events-none fixed inset-0 z-5"
+              style={{ boxShadow: 'inset 0 0 110px rgba(239, 68, 68, 0.62)' }}
+            />
+          )}
+        </>
+      )}
+
+      {/* Twilight Teleport Transition Veil */}
+      {hud.zoneTransitionAlpha > 0.01 && (
+        <div
+          className="pointer-events-none fixed inset-0 z-45 flex items-center justify-center bg-[#060918]"
+          style={{ opacity: hud.zoneTransitionAlpha }}
+        >
+          <div className="font-display text-sm font-bold tracking-[0.28em] text-sky-200 uppercase">
+            {inLobby ? 'Entering Combat Zone' : 'Returning to Kidapawan Park'}
+          </div>
+        </div>
+      )}
+
+      {/* Fatal WebGL Error Box */}
+      {fatalError && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center modal-safe-inset">
+          <div className="max-w-lg rounded-xl border-2 border-red-500 bg-stone-950/96 p-6 text-red-200 shadow-2xl">
+            <h2 className="font-display text-lg font-bold text-red-400">WebGL / Engine Error</h2>
+            <p className="mt-2 font-mono-num text-xs leading-relaxed whitespace-pre-wrap">{fatalError}</p>
+            <div className="mt-4 flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setFatalError(null);
+                  setEngineConfig((prev) => ({ attempt: prev.attempt + 1, safeMode: true }));
+                }}
+                className="rounded-lg bg-amber-400 px-4 py-2 text-sm font-semibold text-stone-950 transition-transform active:scale-95"
+              >
+                Retry (Low-Power Mode)
+              </button>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="rounded-lg bg-sky-500 px-4 py-2 text-sm font-semibold text-stone-950 transition-transform active:scale-95"
+              >
+                Reload Preview
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Floating Damage & Kill Indicators */}
+      <div className="pointer-events-none fixed inset-0 z-15 overflow-hidden">
+        {floats.map((item) => (
+          <div
+            key={item.id}
+            className="animate-float-txt font-display absolute font-extrabold tracking-tight"
+            style={{
+              left: `${item.x}px`,
+              top: `${item.y}px`,
+              color: item.color,
+              fontSize: `${Math.round(15 * (item.scale ?? 1))}px`,
+              textShadow: '0 2px 6px rgba(12, 10, 9, 0.92)',
+            }}
+          >
+            {item.text}
+          </div>
+        ))}
+      </div>
+
+      {/* Rare / Event Loot Toast Stack */}
+      {lootToasts.length > 0 && (
+        <div
+          className="pointer-events-none fixed z-30 flex flex-col items-end gap-2"
+          style={{
+            top: 'max(68px, calc(env(safe-area-inset-top, 0px) + 56px))',
+            right: 'max(12px, env(safe-area-inset-right, 0px))',
+          }}
+        >
+          {lootToasts.map((t) => (
+            <div
+              key={t.id}
+              className={`flex items-center gap-2.5 rounded-xl border px-3.5 py-2 shadow-xl ${
+                t.rarity >= 5
+                  ? 'border-amber-400/90 bg-stone-950/96 text-amber-200 shadow-[0_0_20px_rgba(251,191,36,0.3)]'
+                  : 'border-purple-400/80 bg-stone-950/96 text-purple-200 shadow-[0_0_16px_rgba(192,132,252,0.25)]'
+              }`}
+            >
+              <ItemArtwork
+                kind={t.name.toLowerCase().includes('shard') ? 'shard' : t.name.toLowerCase().includes('ore') || t.name.toLowerCase().includes('core') || t.name.toLowerCase().includes('dust') ? 'material' : 'artifact'}
+                rarity={t.rarity}
+                alt={t.name}
+                sizeClass="h-9 w-9"
+              />
+              <div>
+                <div className="font-display text-xs font-extrabold">
+                  {'★'.repeat(t.rarity)} {t.name}
+                </div>
+                <div className="text-[10px] text-stone-400">{t.subtitle}</div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Cinematic Wave Start Banner */}
+      {waveBanner && phase === 'playing' && !anyModalOpen && (
+        <div
+          className="pointer-events-none fixed left-1/2 z-25 -translate-x-1/2 px-3"
+          style={{ top: 'max(64px, calc(env(safe-area-inset-top, 0px) + 52px))' }}
+        >
+          <div
+            className="animate-banner-slam rounded-2xl border bg-stone-950/94 px-6 py-2.5 text-center shadow-2xl"
+            style={{
+              borderColor: `${accent}99`,
+              boxShadow: `0 0 28px ${accent}44`,
+            }}
+          >
+            <div className="font-display text-sm font-extrabold tracking-[0.22em] uppercase sm:text-lg" style={{ color: accent }}>
+              WAVE {waveBanner.wave} · {hud.waveName}
+            </div>
+            <div className="mt-0.5 text-[11px] font-semibold tracking-wide text-stone-200 sm:text-xs">
+              {waveBanner.subtitle}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Dopamine Killstreak & Overdrive Callout */}
+      {streakCallout && !waveBanner && phase === 'playing' && !inLobby && !anyModalOpen && (
+        <div
+          key={streakCallout.id}
+          className="pointer-events-none fixed left-1/2 z-25 -translate-x-1/2 px-3"
+          style={{ top: 'max(64px, calc(env(safe-area-inset-top, 0px) + 52px))' }}
+        >
+          <div
+            className="animate-banner-slam rounded-xl border bg-stone-950/92 px-5 py-1.5 text-center shadow-2xl"
+            style={{
+              borderColor: `${streakCallout.color}aa`,
+              boxShadow: `0 0 24px ${streakCallout.color}44`,
+            }}
+          >
+            <div
+              className="font-display text-sm font-black tracking-[0.2em] uppercase sm:text-base"
+              style={{ color: streakCallout.color }}
+            >
+              {streakCallout.title}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Wave Completed Notification + Extraction / Next Wave Choice */}
+      {phase === 'playing' && !inLobby && hud.waveCleared && !anyModalOpen && (
+        <div
+          className="pointer-events-auto fixed left-1/2 z-30 w-[92vw] max-w-md -translate-x-1/2 rounded-2xl border-2 border-cyan-400/75 bg-stone-950/95 p-4 text-center shadow-[0_0_32px_rgba(56,189,248,0.28)]"
+          style={{ top: 'max(64px, calc(env(safe-area-inset-top, 0px) + 52px))' }}
+        >
+          <div className="text-[11px] font-bold tracking-[0.2em] text-cyan-300 uppercase">
+            Wave {hud.wave} Cleared
+          </div>
+          {waveClearNotice && (
+            <div className="mt-2 flex flex-wrap items-center justify-center gap-2 font-mono-num text-xs font-bold">
+              <span className="inline-flex items-center gap-1.5 rounded bg-cyan-950/70 px-2.5 py-1 text-cyan-200 border border-cyan-500/40">
+                <ItemArtwork kind="shard" itemId="apo" alt="Apo Shard" sizeClass="h-5 w-5" accentColor="#22d3ee" />
+                <span>+{waveClearNotice.apoShards} Apo Shards</span>
+              </span>
+              {waveClearNotice.radiantShards > 0 && (
+                <span className="inline-flex items-center gap-1.5 rounded bg-amber-950/70 px-2.5 py-1 text-amber-200 border border-amber-500/40">
+                  <ItemArtwork kind="shard" itemId="radiant" alt="Radiant Shard" sizeClass="h-5 w-5" accentColor="#fbbf24" />
+                  <span>+{waveClearNotice.radiantShards} Radiant</span>
+                </span>
+              )}
+              <span className="rounded bg-sky-950/70 px-2.5 py-1 text-sky-200 border border-sky-500/40">
+                +{waveClearNotice.bonusExp} EXP
+              </span>
+            </div>
+          )}
+          <div className="mt-3 grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => engineRef.current?.returnToParkLobby()}
+              className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-sky-400/60 bg-sky-500/20 px-3 py-2 font-display text-xs font-extrabold text-sky-100 hover:bg-sky-500/30 active:scale-95"
+            >
+              <DoorOpen className="h-4 w-4 text-sky-300" />
+              <span>Return to Park</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => engineRef.current?.advanceNextWave()}
+              className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-amber-400 px-3 py-2 font-display text-xs font-extrabold text-stone-950 hover:bg-amber-300 active:scale-95"
+            >
+              <Swords className="h-4 w-4" />
+              <span>Wave {hud.wave + 1}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Main Playing HUD (Scaled ~35% down for landscape battlefield visibility + Safe Areas) */}
+      {phase !== 'title' && (
+        <div
+          className={`pointer-events-none fixed inset-0 z-10 flex flex-col justify-between hud-safe-inset transition-opacity duration-150 ${
+            anyModalOpen ? 'opacity-15' : 'opacity-100'
+          }`}
+        >
+          <div className="flex items-start justify-between gap-2">
+            {/* Top-Left Compact Status Cluster (Wave + Collapsible Resource Drawer) */}
+            <div className="pointer-events-auto w-44 rounded-xl border border-stone-700/75 bg-stone-950/92 px-2.5 py-1.5 text-stone-100 shadow-lg sm:w-52">
+              {/* Row 1: Class, Wave, Remaining Count & Collapsible Drawer Toggle */}
+              <div className="flex items-center justify-between gap-1">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span style={{ color: el.color }}>
+                    <ClassEmblem servantClass={activeLoadout.servantClass} className="h-3.5 w-3.5 shrink-0" />
+                  </span>
+                  <span className="font-display truncate text-[11px] font-bold tracking-tight text-amber-400 sm:text-xs">
+                    {inLobby ? `Park · W${hud.wave}` : `Wave ${hud.wave}`}
+                  </span>
+                  {!inLobby && (
+                    <span className="font-mono-num shrink-0 text-[10px] text-stone-300">
+                      {hud.waveCleared ? '· Clear' : `· ${hud.waveRemaining} left`}
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setHudDetailsOpen((v) => !v)}
+                  aria-label={hudDetailsOpen ? 'Collapse Resource Details' : 'Expand Resource Details'}
+                  aria-expanded={hudDetailsOpen}
+                  className="-mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-stone-400 hover:bg-stone-800 hover:text-stone-200 active:scale-95"
+                >
+                  {hudDetailsOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                </button>
+              </div>
+
+              {/* Collapsible Drawer: Secondary Metrics (EXP, Shards, Rad, Tier, Score, Kills, Target) */}
+              {hudDetailsOpen && (
+                <div className="mt-1.5 space-y-1 border-t border-stone-800/80 pt-1.5 text-[10px]">
+                  <div className="flex items-center justify-between font-mono-num">
+                    <span className="text-sky-300">
+                      EXP <b>{rpg.bankedExp.toLocaleString()}</b>
+                    </span>
+                    <span className="text-cyan-300">
+                      Shards <b>{rpg.apoShards}</b>
+                    </span>
+                    <span className="text-amber-300">
+                      Rad <b>{rpg.radiantShards}</b>
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-stone-400">
+                    <span className="truncate font-semibold text-emerald-300">
+                      MR {rpg.masteryRank} · {FOUNTAIN_TIER_LABELS[hud.fountainVisualTier].split('·')[1]?.trim() ?? 'Font'}
+                    </span>
+                    <span className="font-mono-num text-amber-200">{hud.score.toLocaleString()}</span>
+                  </div>
+                  {!inLobby && (
+                    <div className="flex items-center justify-between font-mono-num text-stone-300">
+                      <span>Kills {hud.kills}</span>
+                      {hud.lockedTargetName && (
+                        <span className="inline-flex max-w-[100px] items-center gap-1 truncate text-cyan-200 capitalize">
+                          <Crosshair className="h-2.5 w-2.5 shrink-0" />
+                          <span className="truncate">{hud.lockedTargetName}</span>
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Top-Center Zone Pill + Compass Strip + Compact Boss HP & Poise Break Bar */}
+            <div className="flex flex-col items-center gap-1.5">
+              <div
+                className={`hidden items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-bold tracking-wide shadow-md lg:flex ${
+                  inLobby
+                    ? 'border-emerald-400/60 bg-stone-950/88 text-emerald-200'
+                    : 'border-red-400/55 bg-red-950/90 text-red-100'
+                }`}
+              >
+                {inLobby ? (
+                  <>
+                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                    <span>{hud.zoneLabel}</span>
+                  </>
+                ) : (
+                  <>
+                    <Skull className="h-3.5 w-3.5 text-red-400" />
+                    <span>{hud.zoneLabel}</span>
+                  </>
+                )}
+              </div>
+
+              {/* Compass Strip for Active Per-Wave Commission / World Event */}
+              {!inLobby && (hud.activeBounty || hud.activeWorldEvent) && !anyModalOpen && (
+                <div className="flex flex-wrap items-center justify-center gap-1.5">
+                  {hud.activeBounty && !hud.activeBounty.completed && (
+                    <div className="flex items-center gap-1.5 rounded-lg border border-amber-400/45 bg-stone-950/88 px-2.5 py-0.5 text-[10px] text-amber-100 shadow-md">
+                      <Navigation
+                        className="h-3 w-3 text-amber-300"
+                        style={{ transform: `rotate(${hud.activeBounty.dirDeg}deg)` }}
+                      />
+                      <span className="max-w-[110px] truncate font-semibold sm:max-w-none">
+                        {hud.activeBounty.title}
+                      </span>
+                      <span className="font-mono-num text-amber-300">
+                        {hud.activeBounty.progress}/{hud.activeBounty.target}
+                        {commissionStreak >= 2 ? ` · ${commissionStreak}x` : ''}
+                      </span>
+                    </div>
+                  )}
+                  {hud.activeWorldEvent && !hud.activeWorldEvent.completed && (
+                    <div className="hidden items-center gap-1.5 rounded-lg border border-purple-400/50 bg-stone-950/88 px-2.5 py-0.5 text-[10px] text-purple-100 shadow-md md:flex">
+                      <Sparkles className="h-3 w-3 text-purple-300" />
+                      <span className="font-semibold">{hud.activeWorldEvent.title}</span>
+                      <span className="font-mono-num text-purple-300">
+                        {hud.activeWorldEvent.distanceM}m · {hud.activeWorldEvent.progress}/{hud.activeWorldEvent.target} ·{' '}
+                        {hud.activeWorldEvent.remainingSec}s
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Compact Boss Health + Poise / Stagger Break Bar */}
+              {hud.activeBoss && (
+                <div
+                  className="w-[clamp(180px,30vw,320px)] rounded-xl border bg-stone-950/92 px-3 py-1.5 shadow-xl"
+                  style={{
+                    borderColor: hud.activeBoss.color,
+                    boxShadow: `0 0 18px ${hud.activeBoss.color}38`,
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-display truncate text-[11px] font-extrabold tracking-wide text-white sm:text-xs">
+                        {hud.activeBoss.name}
+                      </div>
+                      <div className="hidden truncate text-[9px] font-medium text-stone-400 sm:block">
+                        {hud.activeBoss.subtitle}
+                      </div>
+                    </div>
+                    <span className="font-mono-num shrink-0 text-[10px] font-bold text-rose-200">
+                      {hud.activeBoss.hp}/{hud.activeBoss.maxHp}
+                    </span>
+                  </div>
+                  <div className="mt-1 h-2 w-full overflow-hidden rounded-full border border-stone-700 bg-stone-900">
+                    <div
+                      className="h-full transition-all duration-150"
+                      style={{
+                        width: `${Math.max(0, Math.min(100, (hud.activeBoss.hp / Math.max(1, hud.activeBoss.maxHp)) * 100))}%`,
+                        backgroundColor: hud.activeBoss.color,
+                      }}
+                    />
+                  </div>
+                  <div className="mt-1 flex items-center justify-between text-[9px]">
+                    <span className={hud.activeBoss.isBroken ? 'font-extrabold text-amber-300' : 'text-stone-400'}>
+                      {hud.activeBoss.isBroken
+                        ? `POISE BROKEN (${hud.activeBoss.breakRemainingSec.toFixed(1)}s)`
+                        : 'POISE'}
+                    </span>
+                    <span className="font-mono-num text-stone-300">
+                      {Math.round(hud.activeBoss.poise)}/{Math.round(hud.activeBoss.maxPoise)}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 h-1 w-full overflow-hidden rounded-full bg-stone-800">
+                    <div
+                      className={`h-full transition-all duration-100 ${
+                        hud.activeBoss.isBroken ? 'bg-amber-300' : 'bg-amber-500/80'
+                      }`}
+                      style={{
+                        width: `${Math.max(0, Math.min(100, (hud.activeBoss.poise / Math.max(1, hud.activeBoss.maxPoise)) * 100))}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Top-Right Consolidated 3-Target Utility Bar (Gear, Bounties, Pause) + Live Style Meter */}
+            <div className="flex flex-col items-end gap-1.5">
+              <div className="pointer-events-auto flex items-center justify-end gap-1.5">
+                {/* 1. Gear / Inventory */}
+                <button
+                  type="button"
+                  onClick={() => openMenu('character')}
+                  aria-label="Gear & Inventory"
+                  className="relative flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-xl border border-stone-700/85 bg-stone-950/92 px-2.5 text-xs font-bold text-stone-200 shadow-md hover:border-amber-400/60 hover:bg-stone-800 active:scale-95 whitespace-nowrap"
+                >
+                  <Backpack className="h-4 w-4 text-sky-300" />
+                  <span className="hidden md:inline">Gear</span>
+                </button>
+
+                {/* 2. Bounties & Daily Quests */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenu(null);
+                    setFountainOpen(false);
+                    setBountyOpen(true);
+                  }}
+                  aria-label="Bounties & Quests"
+                  className="relative flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-xl border border-amber-400/45 bg-stone-950/92 px-2.5 text-xs font-bold text-amber-200 shadow-md hover:border-amber-400 hover:bg-stone-800 active:scale-95 whitespace-nowrap"
+                >
+                  <Compass className="h-4 w-4 text-amber-300" />
+                  <span className="hidden md:inline">Bounties</span>
+                  {claimableOpCount > 0 && (
+                    <span className="absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-emerald-400 px-1 font-mono-num text-[9px] font-extrabold text-stone-950">
+                      {claimableOpCount}
+                    </span>
+                  )}
+                </button>
+
+                {/* 3. Pause / Settings */}
+                <button
+                  type="button"
+                  onClick={() =>
+                    phase === 'paused' ? engineRef.current?.resumeGame() : engineRef.current?.pauseGame()
+                  }
+                  aria-label={phase === 'paused' ? 'Resume Game' : 'Pause & Settings'}
+                  className="relative flex h-11 w-11 items-center justify-center rounded-xl border border-stone-700/85 bg-stone-950/92 text-stone-200 shadow-md hover:bg-stone-800 active:scale-95"
+                >
+                  {phase === 'paused' ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}
+                </button>
+              </div>
+
+              {/* Compact Live Style / Combo Rank Card in Combat */}
+              {phase === 'playing' && !inLobby && hud.combo > 0 && !anyModalOpen && (
+                <div
+                  key={hud.combo}
+                  className="animate-combo-pop w-36 rounded-xl border border-amber-400/50 bg-stone-950/88 px-2.5 py-1.5 text-right shadow-lg"
+                >
+                  <div className="flex items-baseline justify-between gap-1.5">
+                    <span
+                      className={`font-display text-lg font-black leading-none ${
+                        hud.comboRank === 'SSS'
+                          ? 'text-amber-300'
+                          : hud.comboRank === 'SS'
+                          ? 'text-pink-400'
+                          : hud.comboRank === 'S'
+                          ? 'text-orange-400'
+                          : hud.comboRank === 'A'
+                          ? 'text-sky-300'
+                          : 'text-stone-200'
+                      }`}
+                    >
+                      {hud.comboRank}
+                    </span>
+                    <div className="font-mono-num text-[10px] font-extrabold text-amber-200">
+                      {hud.combo} HIT{hud.combo > 1 ? 'S' : ''} · {hud.comboMult.toFixed(1)}x
+                    </div>
+                  </div>
+                  <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-stone-800">
+                    <div
+                      className="h-full bg-amber-400 transition-transform duration-75 origin-left"
+                      style={{ transform: `scaleX(${hud.comboTimerRatio})` }}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Bottom-Center Banner-Free 7-Sigil Bar / Overdrive Timer + Single-Line Health Bar */}
+          <div className="mx-auto flex w-[clamp(150px,30vw,280px)] flex-col gap-1 pb-0.5">
+            <div
+              className="flex items-center justify-between text-[10px] font-bold leading-none"
+              style={{ textShadow: '0 1px 3px rgba(0, 0, 0, 0.95)' }}
+            >
+              <span className="truncate text-stone-200">
+                {hud.overdriveActiveSec > 0 ? (
+                  <span className="font-mono-num text-amber-300">
+                    OVERDRIVE · {hud.overdriveActiveSec.toFixed(1)}s
+                  </span>
+                ) : (
+                  <>
+                    Sigils{' '}
+                    <span className="font-mono-num text-amber-300">
+                      {Math.floor(hud.classGauge)}/{SIGIL_MAX_COUNT}
+                    </span>
+                  </>
+                )}
+              </span>
+              <span className="font-mono-num shrink-0 text-stone-100">
+                {Math.ceil(hud.hp)}/{hud.maxHp}
+              </span>
+            </div>
+            {hud.overdriveActiveSec > 0 ? (
+              <div
+                role="progressbar"
+                aria-label="Overdrive Mode Remaining"
+                aria-valuenow={Math.round(hud.overdriveActiveSec * 10) / 10}
+                aria-valuemin={0}
+                aria-valuemax={OVERDRIVE_DURATION_SEC}
+                className="h-1.5 w-full overflow-hidden rounded-full bg-stone-950/60 shadow-[0_0_8px_rgba(251,191,36,0.45)]"
+              >
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-amber-400 via-yellow-300 to-amber-500 transition-[width] duration-100"
+                  style={{ width: `${overdrivePct}%` }}
+                />
+              </div>
+            ) : (
+              <div
+                role="progressbar"
+                aria-label="Sigils"
+                aria-valuenow={Math.floor(hud.classGauge)}
+                aria-valuemin={0}
+                aria-valuemax={SIGIL_MAX_COUNT}
+                className="flex gap-1"
+              >
+                {Array.from({ length: sigilPips }).map((_, i) => {
+                  const lit = hud.classGauge >= i + 1;
+                  return (
+                    <span
+                      key={i}
+                      className="h-1 flex-1 rounded-full transition-colors"
+                      style={{
+                        backgroundColor: lit ? el.color : 'rgba(28, 25, 23, 0.55)',
+                        boxShadow: lit ? `0 0 6px ${el.color}99` : '0 1px 2px rgba(0, 0, 0, 0.7)',
+                      }}
+                    />
+                  );
+                })}
+              </div>
+            )}
+            <div
+              role="progressbar"
+              aria-label="Health"
+              aria-valuenow={Math.ceil(hud.hp)}
+              aria-valuemin={0}
+              aria-valuemax={hud.maxHp}
+              className="h-[5px] w-full overflow-hidden rounded-full bg-stone-950/55 shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+            >
+              <div
+                className={`h-full rounded-full transition-all duration-150 ${hpColor}`}
+                style={{ width: `${hpPercent}%` }}
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Sacred Fountain Upgrade Modal (Park Lobby Only) */}
+      {fountainOpen && inLobby && (
+        <FountainModal
+          rpg={rpg}
+          stats={stats}
+          activeZone={hud.activeZone}
+          onRpgChange={(nextRpg, triggerPulse) => {
+            setRpg(nextRpg);
+            if (triggerPulse) {
+              engineRef.current?.setFountainRanks(nextRpg.fountainRanks, true);
+            }
+          }}
+          onClose={() => setFountainOpen(false)}
+        />
+      )}
+
+      {/* Kidapawan Per-Wave Commissions, Daily Quests & Mastery Milestones Modal */}
+      {bountyOpen && (
+        <BountyBoardModal
+          rpg={rpg}
+          activeZone={hud.activeZone}
+          currentWave={hud.wave}
+          waveCommissions={waveCommissions}
+          commissionStreak={commissionStreak}
+          rerollsRemaining={Math.max(0, 1 - commissionRerollsUsed)}
+          activeBounty={activeBounty}
+          onSelectBounty={handleSelectBounty}
+          onRerollCommissions={handleRerollCommissions}
+          onClaimBounty={handleClaimBounty}
+          onPushToast={pushLootToast}
+          onRpgChange={setRpg}
+          onClose={() => setBountyOpen(false)}
+        />
+      )}
+
+      {/* Character, Forge, Runes & Settings Modal */}
+      {menu && (
+        <CharacterMenu
+          tab={menu}
+          onTab={setMenu}
+          onClose={closeMenu}
+          rpg={rpg}
+          onRpg={setRpg}
+          loadout={activeLoadout}
+          onSelectLoadout={(next) => {
+            setServantClass(next.servantClass);
+            setElement(next.element);
+          }}
+          activeZone={hud.activeZone}
+          stats={stats}
+          energy={hud.energy}
+          accessibility={accessibility}
+          onAccessibilityChange={setAccessibility}
+          bestScore={bestScore}
+          bestWave={bestWave}
+          onResetSave={handleResetSave}
+          onDragRotate={(dx) => engineRef.current?.rotateCharacterMenu(dx)}
+          userDisplayName={userDisplayName}
+          cloudSyncStatus={cloudSyncStatus}
+          onSignInGoogle={handleSignInGoogle}
+          onSignOut={handleSignOut}
+          onPresetSaved={(preset: BuildPreset) => {
+            if (authUser) {
+              void saveCloudBuildPreset(authUser, preset);
+            }
+          }}
+        />
+      )}
+
+      {/* Touch Controls (Bottom-Left Floating Joystick + Bottom-Right Radial Action Arc) */}
+      {phase === 'playing' && !anyModalOpen && (
+        <TouchControls
+          servantClass={activeLoadout.servantClass}
+          element={activeLoadout.element}
+          onJoystickMove={handleJoystickMove}
+          onAttackHeldChange={handleAttackHeldChange}
+          onDash={handleDash}
+          onSkill={handleSkill}
+          onBurst={handleBurst}
+          onToggleLock={handleToggleLock}
+          onInteract={handleInteract}
+          dashCooldownRatio={hud.dashCooldownRatio}
+          dashCooldownSec={hud.dashCooldownSec}
+          skillCooldownRatio={hud.skillCooldownRatio}
+          skillCooldownSec={hud.skillCooldownSec}
+          energy={hud.energy}
+          isExhausted={hud.isExhausted}
+          counterReadySec={hud.counterReadySec}
+          finisherReady={hud.finisherReady}
+          interactLabel={interactLabel}
+          attackChainStep={hud.attackChainStep}
+          attackChainTotal={hud.attackChainTotal}
+          lockedTargetId={hud.lockedTargetId}
+          isHardLocked={hud.isHardLocked}
+        />
+      )}
+
+      {/* Title Selection Stage */}
+      {phase === 'title' && !fatalError && (
+        <TitleSelectionStage
+          servantClass={servantClass}
+          element={element}
+          titleViewMode={titleViewMode}
+          onTitleViewModeChange={setTitleViewMode}
+          isMuted={hud.isMuted}
+          onToggleMute={() => engineRef.current?.toggleMute()}
+          bestWave={bestWave}
+          bestScore={bestScore}
+          onSelectClass={handleSelectClass}
+          onSelectElement={handleSelectElement}
+          onStartRun={startWithLoadout}
+          reducedMotion={accessibility.reducedMotion}
+          userDisplayName={userDisplayName}
+          onSignInGoogle={handleSignInGoogle}
+          onSignOut={handleSignOut}
+        />
+      )}
+
+      {/* Pause Modal with Fused Settings Bar, Audio Sliders, Bounties & FPS Display */}
+      {phase === 'paused' && !anyModalOpen && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-stone-950/78 modal-safe-inset">
+          <div className="max-h-[92dvh] w-full max-w-md overflow-y-auto rounded-2xl border border-stone-700 bg-stone-950/96 p-5 sm:p-6 text-center shadow-2xl">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-display text-xl font-bold text-stone-50 sm:text-2xl">Game Paused</h2>
+              <span className="rounded-md border border-stone-700 bg-stone-900 px-2 py-0.5 font-mono-num text-[11px] font-bold text-emerald-300">
+                {hud.fps} FPS
+              </span>
+            </div>
+            <p className="mt-1 text-left font-mono-num text-xs text-stone-400">
+              Wave {hud.wave} · {hud.kills} Kills · {rpg.apoShards} Shards · {rpg.bankedExp.toLocaleString()} EXP
+            </p>
+
+            {/* Fused Settings Bar inside Pause Banner with Real Volume Sliders */}
+            <div className="my-3.5 rounded-xl border border-stone-800 bg-stone-900/90 p-3 space-y-2.5 text-left">
+              <div className="text-[10px] font-bold tracking-wider text-stone-400 uppercase">
+                Quick Settings &amp; Audio
+              </div>
+
+              {/* SFX Audio Slider */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="flex items-center gap-1.5 text-stone-300 font-semibold">
+                    {hud.isMuted || hud.sfxVolume <= 0.01 ? (
+                      <VolumeX className="h-3.5 w-3.5 text-red-400" />
+                    ) : (
+                      <Volume2 className="h-3.5 w-3.5 text-sky-400" />
+                    )}
+                    <span>Sound Effects (SFX)</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.toggleMute()}
+                    className="min-h-[28px] px-1.5 text-[11px] font-bold text-sky-400 hover:underline"
+                  >
+                    {hud.isMuted ? 'Unmute' : 'Mute'}
+                  </button>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="range"
+                    min="0"
+                    max="1"
+                    step="0.05"
+                    value={hud.sfxVolume}
+                    onChange={(e) => engineRef.current?.setSfxVolume(parseFloat(e.target.value))}
+                    className="h-2.5 w-full cursor-pointer accent-sky-400 rounded-lg bg-stone-800"
+                  />
+                  <span className="font-mono-num text-[11px] text-stone-300 w-9 text-right">
+                    {Math.round(hud.sfxVolume * 100)}%
+                  </span>
+                </div>
+              </div>
+
+              {/* Music Audio Slider */}
+              <div className="space-y-1 border-t border-stone-800 pt-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="flex items-center gap-1.5 text-stone-300 font-semibold">
+                    <Music className="h-3.5 w-3.5 text-amber-400" />
+                    <span>Background Music</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.toggleMusicMute()}
+                    className="min-h-[28px] px-1.5 text-[11px] font-bold text-amber-400 hover:underline"
+                  >
+                    {hud.isMusicMuted ? 'Unmute' : 'Mute'}
+                  </button>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="range"
+                    min="0"
+                    max="1"
+                    step="0.05"
+                    value={hud.musicVolume}
+                    onChange={(e) => engineRef.current?.setMusicVolume(parseFloat(e.target.value))}
+                    className="h-2.5 w-full cursor-pointer accent-amber-400 rounded-lg bg-stone-800"
+                  />
+                  <span className="font-mono-num text-[11px] text-stone-300 w-9 text-right">
+                    {Math.round(hud.musicVolume * 100)}%
+                  </span>
+                </div>
+              </div>
+
+              {/* Camera Zoom Slider (Moved into Pause Banner) */}
+              <div className="space-y-1 border-t border-stone-800 pt-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="flex items-center gap-1.5 text-stone-300 font-semibold">
+                    <ZoomIn className="h-3.5 w-3.5 text-amber-300" />
+                    <span>Camera Zoom</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.resetZoom()}
+                    className="min-h-[28px] px-1.5 text-[11px] font-bold text-amber-300 hover:underline"
+                  >
+                    Reset
+                  </button>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="range"
+                    min={MIN_ZOOM}
+                    max={MAX_ZOOM}
+                    step="0.05"
+                    value={hud.zoom}
+                    onChange={(e) => engineRef.current?.setZoom(parseFloat(e.target.value))}
+                    className="h-2.5 w-full cursor-pointer accent-amber-400 rounded-lg bg-stone-800"
+                  />
+                  <span className="font-mono-num text-[11px] text-stone-300 w-10 text-right">
+                    {hud.zoom.toFixed(2)}x
+                  </span>
+                </div>
+              </div>
+
+              {/* Screen Shake Slider */}
+              <div className="space-y-1 border-t border-stone-800 pt-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-stone-300 font-semibold">Screen Shake Intensity</span>
+                  <span className="font-mono-num text-xs font-bold text-amber-300">
+                    {Math.round(accessibility.shakeStrength * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.1"
+                  value={accessibility.shakeStrength}
+                  onChange={(e) =>
+                    setAccessibility((prev) => ({
+                      ...prev,
+                      shakeStrength: parseFloat(e.target.value),
+                    }))
+                  }
+                  className="h-2.5 w-full cursor-pointer accent-amber-400 rounded-lg bg-stone-800"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={() => engineRef.current?.resumeGame()}
+                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-amber-500 px-5 py-2.5 font-display text-sm font-bold text-stone-950 active:scale-95 shadow-lg"
+              >
+                <Play className="h-4 w-4 fill-current" />
+                <span>Resume Game</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  engineRef.current?.resumeGame();
+                  openMenu('settings');
+                }}
+                className="flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-xl border border-stone-700 bg-stone-900 px-3 py-2 font-display text-xs font-semibold text-stone-200 hover:bg-stone-800 active:scale-95"
+              >
+                <Settings className="h-4 w-4" />
+                <span>Cloud &amp; More Settings</span>
+              </button>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => engineRef.current?.restartGame()}
+                  className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-stone-700 bg-stone-900 px-3 py-2 font-display text-xs font-semibold text-stone-200 hover:bg-stone-800 active:scale-95"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>Restart Wave 1</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => engineRef.current?.returnToCharacterSelect()}
+                  className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-stone-700 bg-stone-900 px-3 py-2 font-display text-xs font-semibold text-amber-300 hover:bg-stone-800 active:scale-95"
+                >
+                  <Users className="h-3.5 w-3.5" />
+                  <span>Characters</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Game Over Modal — Allows Retreating to Park Fountain keeping EXP & Apo Shards */}
+      {phase === 'gameover' && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-stone-950/84 modal-safe-inset">
+          <div className="max-h-[92dvh] w-full max-w-sm overflow-y-auto rounded-2xl border border-red-500/40 bg-stone-950/96 p-6 text-center shadow-2xl">
+            <h2 className="font-display text-balance text-2xl font-extrabold text-red-400 sm:text-3xl">
+              Fallen in Combat
+            </h2>
+            <p className="mt-2 text-xs text-stone-300">
+              Your banked EXP ({rpg.bankedExp.toLocaleString()}) and Apo Shards ({rpg.apoShards}) are preserved. Empower at the Park Fountain before your next deployment.
+            </p>
+
+            <div className="mt-5 grid grid-cols-3 gap-2 rounded-xl border border-stone-800 bg-stone-900/90 p-3">
+              <div>
+                <div className="text-[11px] text-stone-400">Kills</div>
+                <div className="font-mono-num mt-0.5 text-lg font-bold text-stone-50">{hud.kills}</div>
+              </div>
+              <div>
+                <div className="text-[11px] text-stone-400">Wave</div>
+                <div className="font-mono-num mt-0.5 text-lg font-bold text-amber-400">{hud.wave}</div>
+              </div>
+              <div>
+                <div className="text-[11px] text-stone-400">Shards</div>
+                <div className="font-mono-num mt-0.5 text-lg font-bold text-cyan-300">{rpg.apoShards}</div>
+              </div>
+            </div>
+
+            <div className="mt-6 flex flex-col gap-2.5">
+              <button
+                type="button"
+                onClick={() => engineRef.current?.reviveAtParkLobby()}
+                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-sky-400 px-6 py-3.5 font-display text-sm font-extrabold text-stone-950 shadow-lg transition hover:bg-sky-300 active:scale-95"
+              >
+                <Droplets className="h-4 w-4" />
+                <span>Retreat to Park Fountain</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => engineRef.current?.restartGame()}
+                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-amber-500 px-5 py-2.5 font-display text-xs font-bold text-stone-950 hover:bg-amber-400 active:scale-95"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>Fresh Wave 1 Run</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => engineRef.current?.returnToCharacterSelect()}
+                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-stone-700 bg-stone-900 px-5 py-2.5 font-display text-xs font-semibold text-stone-200 hover:bg-stone-800"
+              >
+                <Users className="h-3.5 w-3.5" />
+                <span>Character Selection</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <GameViewport />
+    </ErrorBoundary>
+  );
+}
